@@ -1486,10 +1486,15 @@ void UVCPreview::uvc_preview_assembly_hook(const uvc_assembly_event_t *event, vo
 	if (event->type == UVC_ASSEMBLY_PROGRESS) {
 		notable = live.gen != event->generation || event->complete
 			|| event->bytes >= live.wake_bytes;
-		if (live.gen != event->generation)
-			live.gen_start_ns = processing_now_ns();
+		if (live.gen != event->generation) {
+			const uint32_t at = live.starts_next++ % 8u;
+			live.starts[at].gen = event->generation;
+			live.starts[at].start_ns = processing_now_ns();
+		}
 		live.gen = event->generation;
 		live.data = event->data;
+		live.owner = event->owner;
+		live.slot = event->slot;
 		live.bytes = event->bytes;
 		live.complete = event->complete != 0;
 	} else {
@@ -1802,8 +1807,25 @@ void UVCPreview::do_mjpeg_decode() {
 				}
 			}
 		}
-		if (!streamDecodeComplete(frame))
+		if (!streamDecodeComplete(frame)) {
+			/* A frame that was complete before this thread ever looked at
+			 * it never went through the incremental decoder, so nothing has
+			 * counted what the render before it cost.  It is the costliest
+			 * case: all of its decoding is still to do. */
+			const bool missed = mStream.missed && mMergedRender && !mPlacement.pinned;
+			const uint64_t overlap_ns = missed ? placementTakeOverlap(frame) : 0;
+			const size_t bytes = frame->actual_bytes;
+			if (missed)
+				mPlacement.render_ns = 0;
+			const uint64_t t_whole = processing_now_ns();
 			decodeWholeMjpegFrame(frame);
+			if (missed) {
+				const uint64_t whole_ns = processing_now_ns() - t_whole;
+				const uint64_t decode_ns = whole_ns > mPlacement.render_ns
+					? whole_ns - mPlacement.render_ns : 0;
+				placementCount(placementLoss(decode_ns, bytes, overlap_ns));
+			}
+		}
 		perfHintReport(mStream.work_ns + (processing_now_ns() - t_frame));
 		mStream.work_ns = 0;
 		uvc_frame_release(frame);
@@ -1903,11 +1925,22 @@ void UVCPreview::streamDecodeReleaseOutput(bool unlock_only) {
 	}
 }
 
+/* Done reading the assembly memory of the current generation: libuvc may
+ * reuse it once nothing else holds it. */
+void UVCPreview::streamDecodeUnpin() {
+	if (!mStream.pinned)
+		return;
+	mStream.pinned = false;
+	uvc_assembly_release(mStream.pin_owner, mStream.pin_slot);
+	mStream.pin_owner = NULL;
+}
+
 /* Drop whatever is in progress.  The generation stays recorded as dead so
  * late progress reports for it do not restart the decode. */
 void UVCPreview::streamDecodeAbort() {
 	if (mStream.dec && mStream.active)
 		uvc_mjpeg_stream_abort(mStream.dec);
+	streamDecodeUnpin();
 	streamDecodeReleaseOutput(false);
 	mStream.active = false;
 	mStream.done = false;
@@ -1989,7 +2022,7 @@ void UVCPreview::streamDecodeAdvance(size_t bytes, bool no_more_data) {
 /* Follow the frame the USB thread is assembling. */
 void UVCPreview::streamDecodeFollow(const LiveAssembly &live) {
 	if (!mStream.dec || !mStreamDecodeEnabled || !mGpuPlanarEnabled) {
-		if (mStream.active || mStream.out)
+		if (mStream.active || mStream.out || mStream.pinned)
 			streamDecodeAbort();
 		return;
 	}
@@ -2009,6 +2042,17 @@ void UVCPreview::streamDecodeFollow(const LiveAssembly &live) {
 		mStream.dead = false;
 		mStream.work_ns = 0;
 		mStream.fed = 0;
+		/* Hold the memory for as long as it is read from here: without the
+		 * reference libuvc is free to start another frame in it the moment
+		 * this one is discarded, or published and dropped by its consumers.
+		 * Refused means that has already happened. */
+		if (!uvc_assembly_retain(live.owner, live.slot, live.gen)) {
+			mStream.dead = true;
+			return;
+		}
+		mStream.pinned = true;
+		mStream.pin_owner = live.owner;
+		mStream.pin_slot = live.slot;
 		uvc_mjpeg_stream_begin(mStream.dec, live.data, (uint32_t)frameWidth,
 			(uint32_t)frameHeight);
 		mStream.active = true;
@@ -2022,15 +2066,17 @@ void UVCPreview::streamDecodeFollow(const LiveAssembly &live) {
 /* `frame` was published.  If it is the one decode-ahead has been working on,
  * finish it (often there is nothing left to do) and present it. */
 bool UVCPreview::streamDecodeComplete(uvc_frame_t *frame) {
+	mStream.missed = false;
 	if (!mStream.dec || !frame->assembly_generation
 			|| mStream.gen != frame->assembly_generation) {
 		/* Not ours: it never reported progress, or the decode thread has not
 		 * looked at it yet.  Make sure nothing stale is still held. */
-		if (mStream.active || mStream.out)
+		if (mStream.active || mStream.out || mStream.pinned)
 			streamDecodeAbort();
 		if (frame->assembly_generation) {
 			mStream.gen = frame->assembly_generation;
 			mStream.dead = true;
+			mStream.missed = mStream.dec && mStreamDecodeEnabled && mGpuPlanarEnabled;
 		}
 		return false;
 	}
@@ -2042,6 +2088,8 @@ bool UVCPreview::streamDecodeComplete(uvc_frame_t *frame) {
 		streamDecodeAbort();
 		return false;
 	}
+	/* `frame` is that same memory and carries its own reference. */
+	streamDecodeUnpin();
 
 	/* What was left to decode once the whole frame was in, and how long it took. */
 	uint64_t tail_ns = 0;
@@ -2100,35 +2148,60 @@ void UVCPreview::deliverPlanarFrame(uvc_frame_t *frame) {
 	if (mPlacement.pinned)
 		return;
 	const uint64_t t_end = processing_now_ns();
+	mPlacement.render_ns = t_end - t_begin;
+	/* The next frame dequeued is charged with this, if it had begun to
+	 * arrive before the render finished: placementTakeOverlap(). */
+	mPlacement.render_begin_ns = t_begin;
+	mPlacement.render_end_ns = t_end;
+}
 
-	/* Had the next frame begun to arrive before that finished?  From then
-	 * on this thread should have been decoding it. */
+/* Had `frame` begun to arrive before the latest render finished?  From then on
+ * this thread should have been decoding it.  The frame's own start is used,
+ * not the newest assembly's: by now a later frame may be the one arriving. */
+uint64_t UVCPreview::placementTakeOverlap(const uvc_frame_t *frame) {
+	const uint64_t begin_ns = mPlacement.render_begin_ns;
+	const uint64_t end_ns = mPlacement.render_end_ns;
+	mPlacement.render_end_ns = 0;
+	const uint32_t gen = frame->assembly_generation;
+	if (!end_ns || !gen)
+		return 0;
+
+	uint64_t start_ns = 0;
 	pthread_mutex_lock(&mjpeg_decode_mutex);
-	const uint32_t next_gen = mLive.gen;
-	const uint64_t next_start_ns = mLive.gen_start_ns;
-	pthread_mutex_unlock(&mjpeg_decode_mutex);
-	mPlacement.overlap_gen = 0;
-	if (next_gen && next_gen != mStream.gen && next_start_ns && next_start_ns < t_end) {
-		mPlacement.overlap_gen = next_gen;
-		mPlacement.overlap_ns = t_end - (next_start_ns > t_begin ? next_start_ns : t_begin);
+	for (uint32_t i = 0; i < 8u; i++) {
+		if (mLive.starts[i].gen == gen) {
+			start_ns = mLive.starts[i].start_ns;
+			break;
+		}
 	}
+	pthread_mutex_unlock(&mjpeg_decode_mutex);
+	if (!start_ns || start_ns >= end_ns)
+		return 0;
+	return end_ns - (start_ns > begin_ns ? start_ns : begin_ns);
+}
+
+/* The frame was late by the decoding it was behind on.  Rendering its
+ * predecessor can only account for as much of that as the render kept this
+ * thread from it; the rest it would have been behind by anyway. */
+uint64_t UVCPreview::placementLoss(uint64_t tail_ns, size_t tail_bytes, uint64_t overlap_ns) {
+	if (!overlap_ns || tail_bytes <= PLACEMENT_TAIL_ALLOWANCE)
+		return 0;
+	const uint64_t behind_ns = tail_ns * (tail_bytes - PLACEMENT_TAIL_ALLOWANCE) / tail_bytes;
+	return behind_ns < overlap_ns ? behind_ns : overlap_ns;
 }
 
 void UVCPreview::notePlacementCost(const uvc_frame_t *frame, uint64_t tail_ns, size_t tail_bytes) {
 	if (!mMergedRender || mPlacement.pinned)
 		return;
 
-	/* The frame was late by the decoding it was behind on.  Rendering its
-	 * predecessor can only account for as much of that as the render kept
-	 * this thread from it; the rest it would have been behind by anyway. */
-	if (mPlacement.overlap_gen && mPlacement.overlap_gen == frame->assembly_generation
-			&& tail_bytes > PLACEMENT_TAIL_ALLOWANCE) {
-		const uint64_t behind_ns =
-			tail_ns * (tail_bytes - PLACEMENT_TAIL_ALLOWANCE) / tail_bytes;
-		mPlacement.lost_ns += behind_ns < mPlacement.overlap_ns
-			? behind_ns : mPlacement.overlap_ns;
-	}
-	mPlacement.overlap_gen = 0;
+	placementCount(placementLoss(tail_ns, tail_bytes, placementTakeOverlap(frame)));
+}
+
+void UVCPreview::placementCount(uint64_t lost_ns) {
+	if (!mMergedRender || mPlacement.pinned)
+		return;
+
+	mPlacement.lost_ns += lost_ns;
 	if (++mPlacement.frames < PLACEMENT_WINDOW_FRAMES)
 		return;
 

@@ -328,6 +328,12 @@ static unsigned int _uvc_iso_host_packet_cap(uvc_stream_handle_t *strmh) {
 	 if (LIKELY(data_len > 0)) {
 		 strmh->first_video_payload_received = 1;
 		 _uvc_diag_first_payload(strmh, data_len, "iso");
+		 if (UNLIKELY(!strmh->outbuf)) {
+			 /* The frame before this one was published or dropped at this
+			  * packet's header and no pool slot was free to start the next. */
+			 _uvc_diag_mjpeg_drop(strmh, "slot-exhausted");
+			 return;
+		 }
 		 if (LIKELY(strmh->got_bytes + data_len <= strmh->size_buf)) {
 #if UVC_RUNTIME_DIAG_ENABLED
 			 _uvc_diag_iso_payload_bytes(strmh, payload + header_len, data_len);

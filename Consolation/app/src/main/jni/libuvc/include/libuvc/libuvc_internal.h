@@ -396,6 +396,8 @@ struct uvc_stream_handle {
   size_t frame_pool_hardware_buffer_strides[LIBUVC_FRAME_POOL_SLOTS];
   uint8_t frame_pool_hardware_buffer_locked[LIBUVC_FRAME_POOL_SLOTS];
   uint32_t frame_pool_refs[LIBUVC_FRAME_POOL_SLOTS];
+  /* Assembly generation whose bytes each slot holds, 0 = none (cb_mutex). */
+  uint32_t frame_pool_asm_gen[LIBUVC_FRAME_POOL_SLOTS];
   uint8_t out_slot, hold_slot;
   pthread_mutex_t cb_mutex;
   pthread_cond_t cb_cond;

@@ -162,13 +162,22 @@ private:
 		uint32_t discarded_gen;	/**< latest generation reported discarded */
 		bool dirty;				/**< enough has changed to be worth the decode thread's attention */
 		bool waiting;			/**< the decode thread is asleep, waiting to be signalled */
-		uint64_t gen_start_ns;	/**< when `gen`'s first bytes were reported */
+		/** When the first bytes of each recent generation were reported.
+		 * More than one is kept: a frame can be dequeued after its
+		 * successors have begun arriving. */
+		struct { uint32_t gen; uint64_t start_ns; } starts[8];
+		uint32_t starts_next;
 		size_t wake_bytes;		/**< byte count at which more progress becomes worth attention */
+		void *owner;			/**< where `data` lives, for uvc_assembly_retain() */
+		uint32_t slot;
 	} mLive;
 	struct StreamDecode {
 		uvc_mjpeg_stream_decoder_t *dec;
 		uint32_t gen;			/**< generation this state refers to (0 = none) */
 		const uint8_t *data;	/**< where that generation's bytes live */
+		bool pinned;			/**< holding a reference on that memory while reading it */
+		void *pin_owner;
+		uint32_t pin_slot;
 		bool active;			/**< decoder holds an image in progress */
 		bool done;				/**< image fully decoded, waiting for its verdict */
 		bool dead;				/**< this generation is left to the whole-frame path */
@@ -179,8 +188,10 @@ private:
 		uint64_t work_ns;		/**< decode time spent on this generation so far */
 		size_t fed;				/**< bytes the decoder has been shown so far */
 		uint32_t failures;		/**< consecutive frames the whole-frame path had to redo */
+		bool missed;			/**< the latest published frame was complete before it was ever looked at */
 	} mStream;
 	bool waitMjpegWork(uvc_frame_t **final_frame, LiveAssembly *live);
+	void streamDecodeUnpin();
 	void streamDecodeFollow(const LiveAssembly &live);
 	void streamDecodeAdvance(size_t bytes, bool no_more_data);
 	bool streamDecodeAcquireOutput();
@@ -209,10 +220,11 @@ private:
 	 * the rendering moves to the preview thread for the rest of the stream. */
 	struct RenderPlacement {
 		bool pinned;			/**< fixed by debug.consolation.merged_render */
-		uint32_t overlap_gen;	/**< frame that began arriving before its predecessor's render ended */
-		uint64_t overlap_ns;	/**< how long that render kept the decode thread from it */
+		uint64_t render_begin_ns;	/**< the latest render on this thread, not yet */
+		uint64_t render_end_ns;		/**< charged to a frame (end 0 = none) */
 		uint64_t lost_ns;		/**< this window: latency the renders cost */
 		uint32_t frames;		/**< this window: frames counted */
+		uint64_t render_ns;		/**< how long the latest render on this thread took */
 	} mPlacement;
 	/** Render `frame` here or hand it to the preview thread. */
 	void deliverPlanarFrame(uvc_frame_t *frame);
@@ -220,6 +232,15 @@ private:
 	 * `tail_bytes` still undecoded at that point: account for how much of
 	 * that the previous frame's render caused. */
 	void notePlacementCost(const uvc_frame_t *frame, uint64_t tail_ns, size_t tail_bytes);
+	/** How much of a frame's `tail_ns` of late decoding a render that kept
+	 * this thread busy for `overlap_ns` accounts for. */
+	static uint64_t placementLoss(uint64_t tail_ns, size_t tail_bytes, uint64_t overlap_ns);
+	/** How long the latest render kept this thread from `frame`, going by when
+	 * that frame itself began to arrive.  Charges the render: a second call
+	 * returns 0 until there has been another one. */
+	uint64_t placementTakeOverlap(const uvc_frame_t *frame);
+	/** Count a frame and what it lost; move the rendering if it is not paying. */
+	void placementCount(uint64_t lost_ns);
 	int previewFormat;
 	size_t previewBytes;
 //

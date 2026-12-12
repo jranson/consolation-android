@@ -655,9 +655,16 @@ enum uvc_assembly_event_type {
  * data[0 .. bytes) is stable and may be read from any thread until the frame
  * of this generation is published or discarded; bytes past that are still
  * being written.  A reader that is still going when the generation changes
- * must discard what it produced: after a discard the same memory is reused
- * for the next frame.  A published frame carries the same number in
- * uvc_frame_t::assembly_generation, and its data pointer equals `data`.
+ * must discard what it produced.  A published frame carries the same number
+ * in uvc_frame_t::assembly_generation, and its data pointer equals `data`.
+ *
+ * The memory is reused for a later frame once this one is discarded, or
+ * published and let go of by its consumers.  A reader on another thread keeps
+ * it from being reused under it by bracketing its reads of a generation with
+ * uvc_assembly_retain() and uvc_assembly_release(), passing the `owner` and
+ * `slot` of a progress event.  While the reference is held the library writes
+ * nothing there but the rest of that same frame: after a discard it assembles
+ * elsewhere (or drops input while it has nowhere to).
  */
 typedef struct uvc_assembly_event {
 	enum uvc_assembly_event_type type;
@@ -667,9 +674,20 @@ typedef struct uvc_assembly_event {
 	/** The JPEG end-of-image marker has arrived: `bytes` is the whole image.
 	 * The frame is still not known to be valid until it is published. */
 	uint8_t complete;
+	/** UVC_ASSEMBLY_PROGRESS: where `data` lives, for uvc_assembly_retain(). */
+	void *owner;
+	uint32_t slot;
 } uvc_assembly_event_t;
 
 typedef void (uvc_assembly_callback_t)(const uvc_assembly_event_t *event, void *user_ptr);
+
+/** Take a reference on the memory of the frame of `generation`, from any
+ * thread.  Returns 1 if taken; 0 if that frame is no longer there (it was
+ * discarded, or its memory already reused), in which case nothing may be
+ * read.  Each 1 is paired with one uvc_assembly_release(), made before the
+ * stream is stopped. */
+int uvc_assembly_retain(void *owner, uint32_t slot, uint32_t generation);
+void uvc_assembly_release(void *owner, uint32_t slot);
 
 void uvc_set_usb_thread_callbacks(uvc_device_handle_t *devh,
 		uvc_publish_callback_t *publish_cb,

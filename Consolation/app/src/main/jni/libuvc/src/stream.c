@@ -86,6 +86,8 @@ static int _uvc_frame_pick_out_slot_locked(uvc_stream_handle_t *strmh, uint32_t 
 	for (i = 0; i < LIBUVC_FRAME_POOL_SLOTS; i++) {
 		uint32_t slot = (start + i) % LIBUVC_FRAME_POOL_SLOTS;
 		if ((slot != strmh->hold_slot) && (strmh->frame_pool_refs[slot] == 0)) {
+			/* Every caller starts a new frame in it. */
+			strmh->frame_pool_asm_gen[slot] = 0;
 			*slot_out = slot;
 			return 1;
 		}
@@ -102,6 +104,54 @@ void _uvc_stream_try_acquire_outbuf(uvc_stream_handle_t *strmh) {
 		strmh->out_slot = (uint8_t)slot;
 		strmh->outbuf = strmh->frame_pool[strmh->out_slot];
 	}
+	pthread_mutex_unlock(&strmh->cb_mutex);
+}
+
+void _uvc_stream_slot_generation(uvc_stream_handle_t *strmh, uint32_t slot,
+		uint32_t generation) {
+	uint32_t next;
+
+	if (!strmh || !_uvc_frame_slot_valid(slot))
+		return;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	strmh->frame_pool_asm_gen[slot] = generation;
+	if (!generation && strmh->outbuf && strmh->out_slot == slot
+			&& strmh->frame_pool_refs[slot]) {
+		/* The frame being assembled here is dropped, but a reader is still
+		 * on its bytes: the next one goes to another slot, or nowhere until
+		 * one is free (see _uvc_stream_try_acquire_outbuf). */
+		if (_uvc_frame_pick_out_slot_locked(strmh, &next)) {
+			strmh->out_slot = (uint8_t)next;
+			strmh->outbuf = strmh->frame_pool[strmh->out_slot];
+		} else {
+			strmh->outbuf = NULL;
+		}
+	}
+	pthread_mutex_unlock(&strmh->cb_mutex);
+}
+
+int uvc_assembly_retain(void *owner, uint32_t slot, uint32_t generation) {
+	uvc_stream_handle_t *strmh = (uvc_stream_handle_t *)owner;
+	int taken = 0;
+
+	if (!strmh || !generation || !_uvc_frame_slot_valid(slot))
+		return 0;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	if (strmh->frame_pool_asm_gen[slot] == generation) {
+		_uvc_frame_retain_locked(strmh, slot);
+		taken = 1;
+	}
+	pthread_mutex_unlock(&strmh->cb_mutex);
+	return taken;
+}
+
+void uvc_assembly_release(void *owner, uint32_t slot) {
+	uvc_stream_handle_t *strmh = (uvc_stream_handle_t *)owner;
+
+	if (!strmh || !_uvc_frame_slot_valid(slot))
+		return;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	_uvc_frame_release_locked(strmh, slot);
 	pthread_mutex_unlock(&strmh->cb_mutex);
 }
 
@@ -189,7 +239,7 @@ uvc_error_t uvc_frame_hardware_buffer_lock(uvc_frame_t *frame) {
 static void _uvc_discard_assembled_frame(uvc_stream_handle_t *strmh, const char *reason) {
 	if (strmh->frame_format == UVC_FRAME_FORMAT_MJPEG)
 		_uvc_diag_mjpeg_drop(strmh, reason);
-	_uvc_asm_discard(strmh);
+	_uvc_asm_discard(strmh, strmh->out_slot);
 	strmh->got_bytes = 0;
 	strmh->frame_start_monotonic_ns = 0;
 	strmh->frame_complete_monotonic_ns = 0;
@@ -808,7 +858,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 		/* A frame carrying the error bit is "published" only to be skipped by
 		 * its consumers: for anyone decoding ahead that is a discard. */
 		if (strmh->hold_bfh_err)
-			_uvc_asm_discard(strmh);
+			_uvc_asm_discard(strmh, strmh->hold_slot);
 		strmh->asm_open = 0;
 	}
 
@@ -1485,6 +1535,7 @@ uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh,
 			if (strmh->frame_pool_hardware_buffers[i])
 				ahb_slots++;
 			strmh->frame_pool_refs[i] = 0;
+			strmh->frame_pool_asm_gen[i] = 0;
 		}
 		LOGI("startup-diag:libuvc frame_pool backing=%s slots=%u/%u bytes=%zu",
 			ahb_slots == LIBUVC_FRAME_POOL_SLOTS ? "ahardwarebuffer"
@@ -2100,6 +2151,7 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
 		for (i = 0; i < LIBUVC_FRAME_POOL_SLOTS; i++) {
 			_uvc_release_frame_pool_slot(strmh, i);
 			strmh->frame_pool_refs[i] = 0;
+			strmh->frame_pool_asm_gen[i] = 0;
 		}
 		strmh->outbuf = NULL;
 		strmh->holdbuf = NULL;
